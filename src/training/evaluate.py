@@ -74,8 +74,13 @@ def score_edges(
     batch_size: int,
     device: torch.device | str,
     node_dist_enc: Tensor | None = None,
+    to_cpu: bool = True,
 ) -> Tensor:
     """Score a set of edges in mini-batches"""
+    if edges.size(0) == 0:
+        empty = torch.empty(0, dtype=torch.float32)
+        return empty if to_cpu else empty.to(device)
+
     scores: list[Tensor] = []
     edges = edges.to(device)
 
@@ -89,6 +94,7 @@ def score_edges(
             d_u, d_v = node_dist_enc[src], node_dist_enc[dst]
 
         logits = predictor(h[src], h[dst], d_u, d_v)
-        scores.append(logits.squeeze(-1).cpu())
+        scores.append(logits.squeeze(-1))
 
-    return torch.cat(scores, dim=0)
+    out = torch.cat(scores, dim=0)
+    return out.cpu() if to_cpu else out

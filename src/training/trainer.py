@@ -60,8 +60,11 @@ class Trainer:
         self._fast_neg = bool(_perf.get("fast_negatives", False))
         self._edge_keys: Optional[Tensor] = None
 
+        self._all_params = list(encoder.parameters()) + list(predictor.parameters())
+        self._agg_params = self._aggregated_params()
+
         self.optimizer = Adam(
-            list(encoder.parameters()) + list(predictor.parameters()),
+            self._all_params,
             lr=cfg.training.lr,
             weight_decay=cfg.training.weight_decay,
         )
@@ -132,7 +135,7 @@ class Trainer:
 
         _use_fedprox = fedprox_mu > 0.0 and global_params is not None
 
-        perm = torch.randperm(train_pos.size(0))
+        perm = torch.randperm(train_pos.size(0), device=train_pos.device)
         train_pos = train_pos[perm]
 
         for start in range(0, train_pos.size(0), batch_size):
@@ -200,7 +203,7 @@ class Trainer:
 
             if self.cfg.training.grad_clip > 0:
                 torch.nn.utils.clip_grad_norm_(
-                    list(self.encoder.parameters()) + list(self.predictor.parameters()),
+                    self._all_params,
                     max_norm=self.cfg.training.grad_clip,
                 )
 
@@ -212,7 +215,7 @@ class Trainer:
 
             if _use_fedprox:
                 for p, g in zip(
-                    self._aggregated_params(),
+                    self._agg_params,
                     global_params,  # type: ignore[arg-type]
                 ):
                     if p.grad is not None:

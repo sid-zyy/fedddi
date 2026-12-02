@@ -21,8 +21,13 @@ _ENCODER_AGG_KEYS = frozenset(["convs", "feature_proj"])
 _PREDICTOR_AGG_KEYS = frozenset(["mlp"])
 
 
-def round_lr_factor(server_round: int, epoch_in_round: int, local_epochs: int, num_rounds: int,
-                    floor: float = 0.05) -> float:
+def round_lr_factor(
+    server_round: int,
+    epoch_in_round: int,
+    local_epochs: int,
+    num_rounds: int,
+    floor: float = 0.05,
+) -> float:
     """Cosine learning-rate factor over the whole run, from 1.0 at the first local epoch of round 1 to
     `floor` after the last epoch of the last round. Each round continues where the previous one ended.
     """
@@ -68,35 +73,6 @@ class FedDDIClient(NumPyClient):
         # across the run and late rounds keep taking full-size steps.
         self.round_lr_decay = round_lr_decay
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
         self.update_scale = update_scale
         self.poison_target_edges = poison_target_edges
         # Fabricated (emerged) and suppressed (false-negative) edges move in opposite directions under
@@ -107,21 +83,13 @@ class FedDDIClient(NumPyClient):
         self.poisoning_simulator = poisoning_simulator
         self.data_drift_simulator = data_drift_simulator
 
-
-
-
-
-
-
         self.drifted_node_mask = drifted_node_mask
 
         self.encoder = trainer.encoder
         self.predictor = trainer.predictor
-
+        self._agg_params: Optional[List[torch.nn.Parameter]] = None
 
         self._num_model_params: int = len(self.get_parameters(config={}))
-
-
 
         if not self.encoder.uses_fixed_features:
             logger.warning(
@@ -131,7 +99,6 @@ class FedDDIClient(NumPyClient):
                 "Feature Bootstrapping (fixed global features).",
                 cid,
             )
-
 
     def _refresh_round_state(self, config: Dict[str, Scalar]) -> None:
         """Re-derive this round's poisoned dataset, update_scale, poison target edges, and drift
@@ -143,8 +110,12 @@ class FedDDIClient(NumPyClient):
             current_datasets = self.poisoning_simulator.step(server_round)
             ds = current_datasets[self.c_id_int]
             self.trainer.split["train"]["edge"] = ds.edges.to(self.device)
-            self.poison_fabricated_edges = ds.emerged_edges if ds.emerged_edges.numel() else None
-            self.poison_suppressed_edges = ds.false_negative_edges if ds.false_negative_edges.numel() else None
+            self.poison_fabricated_edges = (
+                ds.emerged_edges if ds.emerged_edges.numel() else None
+            )
+            self.poison_suppressed_edges = (
+                ds.false_negative_edges if ds.false_negative_edges.numel() else None
+            )
             if ds.emerged_edges.numel() or ds.false_negative_edges.numel():
                 self.poison_target_edges = torch.cat(
                     [ds.emerged_edges, ds.false_negative_edges], dim=0
@@ -162,41 +133,32 @@ class FedDDIClient(NumPyClient):
                 self.c_id_int
             )
 
+    def _aggregated_param_tensors(self) -> List[torch.nn.Parameter]:
+        """Cached list of aggregated parameter tensors (supports __new__ construction in tests)."""
+        agg = getattr(self, "_agg_params", None)
+        if agg is None:
+            agg = [
+                param for name, param in self.encoder.named_parameters()
+                if _is_aggregated_encoder_param(name)
+            ] + [
+                param for name, param in self.predictor.named_parameters()
+                if _is_aggregated_predictor_param(name)
+            ]
+            self._agg_params = agg
+        return agg
 
     def get_parameters(self, config: Dict[str, Scalar]) -> List[np.ndarray]:
         """Return the subset of parameters to be aggregated by the server"""
-        agg_params: List[np.ndarray] = []
-        for name, param in self.encoder.named_parameters():
-            if _is_aggregated_encoder_param(name):
-                agg_params.append(param.cpu().detach().numpy())
-
-        for name, param in self.predictor.named_parameters():
-            if _is_aggregated_predictor_param(name):
-                agg_params.append(param.cpu().detach().numpy())
-
-        return agg_params
+        return [p.detach().cpu().numpy() for p in self._aggregated_param_tensors()]
 
     def set_parameters(self, parameters: List[np.ndarray]) -> None:
         """Install aggregated parameters received from the server."""
-        idx = 0
-        state_dict = self.encoder.state_dict()
-        for name, _ in self.encoder.named_parameters():
-            if _is_aggregated_encoder_param(name):
-                state_dict[name] = torch.tensor(
-                    parameters[idx], dtype=torch.float32
-                ).to(self.device)
-                idx += 1
-        self.encoder.load_state_dict(state_dict, strict=False)
-
-        state_dict_pred = self.predictor.state_dict()
-        for name, _ in self.predictor.named_parameters():
-            if _is_aggregated_predictor_param(name):
-                state_dict_pred[name] = torch.tensor(
-                    parameters[idx], dtype=torch.float32
-                ).to(self.device)
-                idx += 1
-        self.predictor.load_state_dict(state_dict_pred, strict=False)
-
+        agg = self._aggregated_param_tensors()
+        if len(parameters) != len(agg):
+            raise ValueError(f"Expected {len(agg)} parameter arrays, got {len(parameters)}")
+        with torch.no_grad():
+            for param, arr in zip(agg, parameters):
+                param.copy_(torch.as_tensor(arr, dtype=param.dtype))
 
     def _sync_cuda(self) -> None:
         if self.device.type == "cuda":
@@ -209,10 +171,8 @@ class FedDDIClient(NumPyClient):
     ) -> Tuple[List[np.ndarray], int, Dict[str, Scalar]]:
         """Install global weights, run local_epochs of SGD, return updated weights"""
 
-
         _t_fit0 = time.perf_counter()
         self._refresh_round_state(config)
-
 
         for group in self.trainer.optimizer.param_groups:
             group["params_backup_lr"] = group["lr"]
@@ -220,16 +180,12 @@ class FedDDIClient(NumPyClient):
         for group in self.trainer.optimizer.param_groups:
             group["lr"] = group.get("params_backup_lr", self.trainer.cfg.training.lr)
 
-
         self.set_parameters(parameters)
-
-
-
 
         global_params_t: Optional[List[torch.Tensor]] = None
         if self.algorithm == "fedprox" and self.mu > 0.0:
             global_params_t = [
-                torch.tensor(p, dtype=torch.float32, device=self.device)
+                torch.as_tensor(p, dtype=torch.float32).to(self.device)
                 for p in parameters
             ]
 
@@ -239,7 +195,6 @@ class FedDDIClient(NumPyClient):
             self.algorithm,
             self.local_epochs,
         )
-
 
         for param_group in self.trainer.optimizer.param_groups:
             param_group["lr"] = self.trainer.cfg.training.lr
@@ -252,13 +207,13 @@ class FedDDIClient(NumPyClient):
             )
         else:
             self.trainer.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-                self.trainer.optimizer, T_max=max(self.num_rounds * self.local_epochs, 1)
+                self.trainer.optimizer,
+                T_max=max(self.num_rounds * self.local_epochs, 1),
             )
 
         original_epochs = self.trainer.cfg.training.epochs
         self.trainer.cfg.training.epochs = self.local_epochs
 
-        self._sync_cuda()
         _t_train0 = time.perf_counter()
         loss = 0.0
         for _ in range(self.local_epochs):
@@ -268,7 +223,6 @@ class FedDDIClient(NumPyClient):
             )
 
         self.trainer.cfg.training.epochs = original_epochs
-        self._sync_cuda()
         _t_train = time.perf_counter() - _t_train0
 
         print(
@@ -280,11 +234,6 @@ class FedDDIClient(NumPyClient):
         )
 
         new_params = self.get_parameters(config={})
-
-
-
-
-
 
         if self.update_scale != 1.0:
             new_params = [
@@ -305,159 +254,112 @@ class FedDDIClient(NumPyClient):
             {"loss": float(loss), "cid": int(self.cid)},
         )
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-        if self.device.type == "cuda":
-            torch.cuda.empty_cache()
-
         return result
-
 
     def evaluate(
         self,
         parameters: List[np.ndarray],
         config: Dict[str, Scalar],
+        include_global: bool = True,
     ) -> Tuple[float, int, Dict[str, Scalar]]:
         """Score the global model on the global validation set"""
         self._refresh_round_state(config)
-        self.set_parameters(parameters)
-
-        from src.training.evaluate import evaluate as eval_fn
-        from src.training.evaluate import score_edge_set
-
-        val_edges     = self.trainer.split["valid"]["edge"].to(self.device)
-        val_edges_neg = self.trainer.split["valid"]["edge_neg"].to(self.device)
-
-        global_val_hits = eval_fn(
-            encoder=self.encoder,
-            predictor=self.predictor,
-            edge_index=self.trainer.edge_index,
-            pos_edges=val_edges,
-            neg_edges=val_edges_neg,
-            evaluator=self.trainer.evaluator,
-            batch_size=self.trainer.cfg.training.batch_size,
-            device=self.device,
-            node_dist_enc=self.trainer.dist_enc,
-        )
-        global_val_h20 = float(global_val_hits.get("Hits@20", 0.0))
-
-        metrics: Dict[str, Scalar] = {"Hits@20": global_val_h20}
-
-        logger.info(
-            "[Client %s] evaluate — federated Val Hits@20: %.4f",
-            self.cid,
-            global_val_h20,
-        )
-
-
-
-
-
-
-        if self.drifted_node_mask is not None:
-            mask = self.drifted_node_mask.to(self.device)
-            incident = mask[val_edges[:, 0]] | mask[val_edges[:, 1]]
-            drift_region_edges = val_edges[incident]
-            if drift_region_edges.size(0) > 0:
-                drift_hits = eval_fn(
-                    encoder=self.encoder,
-                    predictor=self.predictor,
-                    edge_index=self.trainer.edge_index,
-                    pos_edges=drift_region_edges,
-                    neg_edges=val_edges_neg,
-                    evaluator=self.trainer.evaluator,
-                    batch_size=self.trainer.cfg.training.batch_size,
-                    device=self.device,
-                    node_dist_enc=self.trainer.dist_enc,
-                )
-                metrics["drift_region_Hits@20"] = float(drift_hits.get("Hits@20", 0.0))
-                metrics["drift_region_n"] = int(drift_region_edges.size(0))
-                logger.info(
-                    "[Client %s] evaluate — drift-region Val Hits@20: %.4f (n=%d)",
-                    self.cid,
-                    metrics["drift_region_Hits@20"],
-                    drift_region_edges.size(0),
-                )
-
-
-
-
-
-
-
-
-
-            non_drift_edges = val_edges[~incident]
-            if non_drift_edges.size(0) > 0:
-                non_drift_hits = eval_fn(
-                    encoder=self.encoder,
-                    predictor=self.predictor,
-                    edge_index=self.trainer.edge_index,
-                    pos_edges=non_drift_edges,
-                    neg_edges=val_edges_neg,
-                    evaluator=self.trainer.evaluator,
-                    batch_size=self.trainer.cfg.training.batch_size,
-                    device=self.device,
-                    node_dist_enc=self.trainer.dist_enc,
-                )
-                metrics["non_drift_region_Hits@20"] = float(non_drift_hits.get("Hits@20", 0.0))
-                metrics["non_drift_region_n"] = int(non_drift_edges.size(0))
-
-
-
-
-        if self.poison_target_edges is not None and self.poison_target_edges.numel() > 0:
-            attack_scores = score_edge_set(
-                encoder=self.encoder,
-                predictor=self.predictor,
-                edge_index=self.trainer.edge_index,
-                edges=self.poison_target_edges.to(self.device),
-                batch_size=self.trainer.cfg.training.batch_size,
-                device=self.device,
-                node_dist_enc=self.trainer.dist_enc,
-            )
-            metrics["poison_attack_mean_prob"] = attack_scores["mean_prob"]
-            metrics["poison_attack_n"] = attack_scores["n"]
-            logger.info(
-                "[Client %s] evaluate — poisoning attack mean_prob: %.4f (n=%d)",
-                self.cid,
-                attack_scores["mean_prob"],
-                attack_scores["n"],
-            )
-
-        for key, edges in (("poison_fabricated_mean_prob", self.poison_fabricated_edges),
-                           ("poison_suppressed_mean_prob", self.poison_suppressed_edges)):
-            if edges is not None and edges.numel() > 0:
-                metrics[key] = score_edge_set(
-                    encoder=self.encoder,
-                    predictor=self.predictor,
-                    edge_index=self.trainer.edge_index,
-                    edges=edges.to(self.device),
-                    batch_size=self.trainer.cfg.training.batch_size,
-                    device=self.device,
-                    node_dist_enc=self.trainer.dist_enc,
-                )["mean_prob"]
-
+        val_edges = self.trainer.split["valid"]["edge"].to(self.device)
         num_examples = int(val_edges.size(0))
 
+        poison_target = getattr(self, "poison_target_edges", None)
+        poison_fab = getattr(self, "poison_fabricated_edges", None)
+        poison_sup = getattr(self, "poison_suppressed_edges", None)
+        has_drift = self.drifted_node_mask is not None
+        has_poison = (
+            (poison_target is not None and poison_target.numel() > 0)
+            or (poison_fab is not None and poison_fab.numel() > 0)
+            or (poison_sup is not None and poison_sup.numel() > 0)
+        )
 
+        if not include_global and not has_drift and not has_poison:
+            return 0.0, num_examples, {}
 
+        self.set_parameters(parameters)
 
-        if self.device.type == "cuda":
-            torch.cuda.empty_cache()
+        from src.training.evaluate import score_edges
+
+        self.encoder.eval()
+        self.predictor.eval()
+        batch_size = self.trainer.cfg.training.batch_size
+
+        with torch.no_grad():
+            h = self.encoder(self.trainer.edge_index.to(self.device))
+
+            metrics: Dict[str, Scalar] = {}
+            if include_global or has_drift:
+                val_edges_neg = self.trainer.split["valid"]["edge_neg"].to(self.device)
+                pos_scores = score_edges(
+                    h, self.predictor, val_edges, batch_size, self.device, self.trainer.dist_enc
+                )
+                neg_scores = score_edges(
+                    h, self.predictor, val_edges_neg, batch_size, self.device, self.trainer.dist_enc
+                )
+
+                def _hits20(pos_s: torch.Tensor) -> float:
+                    res = self.trainer.evaluator.eval({"y_pred_pos": pos_s, "y_pred_neg": neg_scores})
+                    norm = {k.replace("hits@", "Hits@"): float(v) for k, v in res.items()}
+                    return float(norm.get("Hits@20", 0.0))
+
+                if include_global:
+                    global_val_h20 = _hits20(pos_scores)
+                    metrics["Hits@20"] = global_val_h20
+                    logger.info(
+                        "[Client %s] evaluate — federated Val Hits@20: %.4f",
+                        self.cid,
+                        global_val_h20,
+                    )
+
+                if has_drift:
+                    assert self.drifted_node_mask is not None
+                    mask = self.drifted_node_mask.to(self.device)
+                    incident = (mask[val_edges[:, 0]] | mask[val_edges[:, 1]]).cpu()
+                    n_drift = int(incident.sum().item())
+                    if n_drift > 0:
+                        metrics["drift_region_Hits@20"] = _hits20(pos_scores[incident])
+                        metrics["drift_region_n"] = n_drift
+                        logger.info(
+                            "[Client %s] evaluate — drift-region Val Hits@20: %.4f (n=%d)",
+                            self.cid,
+                            metrics["drift_region_Hits@20"],
+                            n_drift,
+                        )
+
+                    n_non_drift = num_examples - n_drift
+                    if n_non_drift > 0:
+                        metrics["non_drift_region_Hits@20"] = _hits20(pos_scores[~incident])
+                        metrics["non_drift_region_n"] = n_non_drift
+
+            if poison_target is not None and poison_target.numel() > 0:
+                logits = score_edges(
+                    h, self.predictor, poison_target.to(self.device),
+                    batch_size, self.device, self.trainer.dist_enc, to_cpu=False,
+                )
+                mean_prob = float(torch.sigmoid(logits).mean().item())
+                n_target = int(poison_target.size(0))
+                metrics["poison_attack_mean_prob"] = mean_prob
+                metrics["poison_attack_n"] = n_target
+                logger.info(
+                    "[Client %s] evaluate — poisoning attack mean_prob: %.4f (n=%d)",
+                    self.cid,
+                    mean_prob,
+                    n_target,
+                )
+
+            for key, edges in (
+                ("poison_fabricated_mean_prob", poison_fab),
+                ("poison_suppressed_mean_prob", poison_sup),
+            ):
+                if edges is not None and edges.numel() > 0:
+                    logits = score_edges(
+                        h, self.predictor, edges.to(self.device),
+                        batch_size, self.device, self.trainer.dist_enc, to_cpu=False,
+                    )
+                    metrics[key] = float(torch.sigmoid(logits).mean().item())
 
         return 0.0, num_examples, metrics

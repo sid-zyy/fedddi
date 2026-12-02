@@ -494,12 +494,11 @@ def pairwise_rank_loss(z: np.ndarray, n_pos: int) -> np.ndarray:
 
 def make_probe_loss_fn(root_trainer: Any, block_map: Dict[str, List[int]], probe_edges: Any) -> LossFn:
     """Build a per-positive ranking-loss callback for one fixed probe batch."""
-    from src.training.caga_probe import score_arrays_on_probe
+    from src.training.caga_probe import probe_rank_loss_on_arrays
 
     n_pos = int(probe_edges.size(0)) // 2
 
     def loss_fn(arrays: NDArrays) -> np.ndarray:
-        z = score_arrays_on_probe(root_trainer, block_map, arrays, probe_edges)
-        return pairwise_rank_loss(z, n_pos)
+        return probe_rank_loss_on_arrays(root_trainer, block_map, arrays, probe_edges, n_pos)
 
     return loss_fn
